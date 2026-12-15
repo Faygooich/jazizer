@@ -5,13 +5,13 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>JAZIZER</title>
 </head>
-<body style="margin:7px 3px 40px 61px; max-width:520px; font-family:Times New Roman,serif;">
+<body>
 
-<h1 style="margin-left:-23px; transform:rotate(-1.5deg);">JAZIZER</h1>
+<h1>JAZIZER</h1>
 <p>Перетащи сюда любой аудиофайл, выбери настройки - получишь тот же трек, но со свингом.
 Всё считается в твоём браузере, файл никуда не отправляется.</p>
 
-<fieldset style="margin-left:14px; width:80%; transform:rotate(0.6deg);">
+<fieldset>
 <legend>Настройки</legend>
 <p>
 <label>Свинг: <input type="number" id="swing" value="0.66" min="0.5" max="0.85" step="0.01"></label><br>
@@ -32,17 +32,17 @@
 </fieldset>
 
 <p>
-<label id="drop" style="display:block; border:3px dashed #000; padding:48px 16px 30px 40px; margin-left:-30px; width:105%; text-align:left; cursor:pointer; transform:rotate(-1deg);">
-<span id="droptext">ПЕРЕТАЩИ ФАЙЛЫ СЮДА<br>или нажми, чтобы выбрать (mp3, wav, m4a, flac, ogg...)</span>
-<input type="file" id="file" accept="audio/*,.mp3,.wav,.m4a,.flac,.ogg,.aac,.opus" multiple style="display:none">
+<div id="drop">
+<b id="droptext">кинь файл сюда (на всю страницу)</b><br>
+<input type="file" id="file" accept="audio/*,.mp3,.wav,.m4a,.flac,.ogg,.aac,.opus" multiple>
 </label>
 </p>
 
-<pre id="log" style="margin-left:25px; transform:rotate(0.4deg);"></pre>
+<pre id="log"></pre>
 <div id="results"></div>
 
-<hr style="width:70%; margin-left:0;">
-<p style="margin-left:40px; transform:rotate(-0.5deg);"><small>
+<hr>
+<p><small>
 <a href="jazizer.bat">jazizer.bat</a> - оригинальная версия для Windows (нужен Python) |
 Результат - WAV 16 бит |
 <a href="https://github.com/Faygooich/jazizer">исходники</a>
@@ -550,7 +550,7 @@ if (typeof document !== "undefined") {
         log("[!] ошибка с " + file.name + ": " + (e && e.message || e));
       }
     }
-    dropText.innerHTML = "ПЕРЕТАЩИ ФАЙЛЫ СЮДА<br>или нажми, чтобы выбрать (mp3, wav, m4a, flac, ogg...)";
+    dropText.textContent = "кинь файл сюда (на всю страницу)";
     busy = false;
   }
 
@@ -560,7 +560,7 @@ if (typeof document !== "undefined") {
   }
 
   $("file").addEventListener("change", e => { add(e.target.files); e.target.value = ""; });
-  const drop = $("drop");
+  const drop = document.body;
   window.addEventListener("dragover", e => { e.preventDefault(); drop.style.background = "#ddd"; });
   window.addEventListener("dragleave", e => { if (!e.relatedTarget) drop.style.background = ""; });
   window.addEventListener("drop", e => {
