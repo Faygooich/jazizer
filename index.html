@@ -8,32 +8,29 @@
 <body>
 
 <h1>JAZIZER</h1>
-<p>Перетащи сюда любой аудиофайл, выбери настройки - получишь тот же трек, но со свингом.
-Всё считается в твоём браузере, файл никуда не отправляется.</p>
 
 <fieldset>
-<legend>Настройки</legend>
+
 <p>
 <label>Свинг: <input type="number" id="swing" value="0.66" min="0.5" max="0.85" step="0.01"></label><br>
-<small>0.50 = ровно, 0.60 = лёгкий, 0.67 = триольный (классика джаза), 0.75 = шаффл.
-Если в треке уже есть свинг, он усиливается поверх, а не сбрасывается.</small>
+
 </p>
 <p>
 <label>Акцент на первую долю, дБ: <input type="number" id="accent" value="5" min="0" max="12" step="0.5"></label>
 </p>
 <p>
 <label>Долей в такте: <input type="number" id="beats" value="4" min="2" max="12" step="1"></label>
-<small>4 для 4/4, 3 для вальса</small>
+
 </p>
 <p>
 <label>Свой темп, BPM: <input type="number" id="bpm" value="0" min="0" max="300" step="1"></label>
-<small>0 = определить автоматически. Если ошибся - впиши сам.</small>
+
 </p>
 </fieldset>
 
 <p>
 <div id="drop">
-<b id="droptext">кинь файл сюда (на всю страницу)</b><br>
+<b id="droptext">кинь файл сюда</b><br>
 <input type="file" id="file" accept="audio/*,.mp3,.wav,.m4a,.flac,.ogg,.aac,.opus" multiple>
 </div>
 </p>
@@ -42,11 +39,7 @@
 <div id="results"></div>
 
 <hr>
-<p><small>
-<a href="jazizer.bat">jazizer.bat</a> - оригинальная версия для Windows (нужен Python) |
-Результат - WAV 16 бит |
-<a href="https://github.com/Faygooich/jazizer">исходники</a>
-</small></p>
+<p></p>
 
 <script>
 "use strict";
@@ -550,7 +543,7 @@ if (typeof document !== "undefined") {
         log("[!] ошибка с " + file.name + ": " + (e && e.message || e));
       }
     }
-    dropText.textContent = "кинь файл сюда (на всю страницу)";
+    dropText.textContent = "кинь файл сюда";
     busy = false;
   }
 
