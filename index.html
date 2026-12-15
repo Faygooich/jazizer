@@ -1,0 +1,573 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JAZIZER</title>
+</head>
+<body style="margin:7px 3px 40px 61px; max-width:520px; font-family:Times New Roman,serif;">
+
+<h1 style="margin-left:-23px; transform:rotate(-1.5deg);">JAZIZER</h1>
+<p>Перетащи сюда любой аудиофайл, выбери настройки - получишь тот же трек, но со свингом.
+Всё считается в твоём браузере, файл никуда не отправляется.</p>
+
+<fieldset style="margin-left:14px; width:80%; transform:rotate(0.6deg);">
+<legend>Настройки</legend>
+<p>
+<label>Свинг: <input type="number" id="swing" value="0.66" min="0.5" max="0.85" step="0.01"></label><br>
+<small>0.50 = ровно, 0.60 = лёгкий, 0.67 = триольный (классика джаза), 0.75 = шаффл.
+Если в треке уже есть свинг, он усиливается поверх, а не сбрасывается.</small>
+</p>
+<p>
+<label>Акцент на первую долю, дБ: <input type="number" id="accent" value="5" min="0" max="12" step="0.5"></label>
+</p>
+<p>
+<label>Долей в такте: <input type="number" id="beats" value="4" min="2" max="12" step="1"></label>
+<small>4 для 4/4, 3 для вальса</small>
+</p>
+<p>
+<label>Свой темп, BPM: <input type="number" id="bpm" value="0" min="0" max="300" step="1"></label>
+<small>0 = определить автоматически. Если ошибся - впиши сам.</small>
+</p>
+</fieldset>
+
+<p>
+<label id="drop" style="display:block; border:3px dashed #000; padding:48px 16px 30px 40px; margin-left:-30px; width:105%; text-align:left; cursor:pointer; transform:rotate(-1deg);">
+<span id="droptext">ПЕРЕТАЩИ ФАЙЛЫ СЮДА<br>или нажми, чтобы выбрать (mp3, wav, m4a, flac, ogg...)</span>
+<input type="file" id="file" accept="audio/*,.mp3,.wav,.m4a,.flac,.ogg,.aac,.opus" multiple style="display:none">
+</label>
+</p>
+
+<pre id="log" style="margin-left:25px; transform:rotate(0.4deg);"></pre>
+<div id="results"></div>
+
+<hr style="width:70%; margin-left:0;">
+<p style="margin-left:40px; transform:rotate(-0.5deg);"><small>
+<a href="jazizer.bat">jazizer.bat</a> - оригинальная версия для Windows (нужен Python) |
+Результат - WAV 16 бит |
+<a href="https://github.com/Faygooich/jazizer">исходники</a>
+</small></p>
+
+<script>
+"use strict";
+
+/* ============================ ядро ============================ */
+
+const N_FFT = 2048, HOP = 512;
+
+function createFFT(n) {
+  const levels = Math.log2(n) | 0;
+  const rev = new Uint32Array(n);
+  for (let i = 0; i < n; i++) {
+    let r = 0;
+    for (let b = 0; b < levels; b++) if (i & (1 << b)) r |= 1 << (levels - 1 - b);
+    rev[i] = r;
+  }
+  const cos = new Float64Array(n / 2), sin = new Float64Array(n / 2);
+  for (let i = 0; i < n / 2; i++) { cos[i] = Math.cos(2 * Math.PI * i / n); sin[i] = -Math.sin(2 * Math.PI * i / n); }
+  return function fft(re, im) {
+    for (let i = 0; i < n; i++) {
+      const j = rev[i];
+      if (j > i) { let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; }
+    }
+    for (let size = 2; size <= n; size <<= 1) {
+      const half = size >> 1, step = n / size;
+      for (let i = 0; i < n; i += size) {
+        for (let j = i, k = 0; j < i + half; j++, k += step) {
+          const l = j + half;
+          const tr = re[l] * cos[k] - im[l] * sin[k];
+          const ti = re[l] * sin[k] + im[l] * cos[k];
+          re[l] = re[j] - tr; im[l] = im[j] - ti;
+          re[j] += tr; im[j] += ti;
+        }
+      }
+    }
+  };
+}
+
+const fft2048 = createFFT(N_FFT);
+const HANN = new Float64Array(N_FFT);
+for (let i = 0; i < N_FFT; i++) HANN[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / N_FFT);
+
+function reflect(i, n) {
+  if (n <= 1) return 0;
+  const p = 2 * (n - 1);
+  i = ((i % p) + p) % p;
+  return i < n ? i : p - i;
+}
+
+const tick = () => new Promise(r => setTimeout(r, 0));
+function makeYielder() {
+  let last = performance.now();
+  return async () => { const now = performance.now(); if (now - last > 40) { await tick(); last = performance.now(); } };
+}
+
+function median(a) {
+  const s = Array.from(a).sort((x, y) => x - y);
+  return s.length ? s[s.length >> 1] : 0;
+}
+
+/* моно для анализа, ~22 кГц */
+function toAnalysis(chans, sr) {
+  const f = Math.max(1, Math.round(sr / 22050));
+  const n = chans[0].length, m = Math.floor(n / f);
+  const out = new Float32Array(m);
+  const c = chans.length;
+  for (let i = 0; i < m; i++) {
+    let s = 0;
+    for (let k = 0; k < f; k++) for (let ch = 0; ch < c; ch++) s += chans[ch][i * f + k];
+    out[i] = s / (f * c);
+  }
+  return { y: out, sr: sr / f };
+}
+
+/* onset strength: мел-спектр -> дБ -> положительная разность -> среднее по полосам */
+async function onsetStrength(x, sr, hop, nMels, fmax, yieldFn) {
+  const nb = N_FFT / 2 + 1;
+  fmax = fmax || sr / 2;
+  const mel = f => 2595 * Math.log10(1 + f / 700);
+  const imel = m => 700 * (Math.pow(10, m / 2595) - 1);
+  const pts = [];
+  for (let i = 0; i < nMels + 2; i++) pts.push(imel(mel(0) + (mel(fmax) - mel(0)) * i / (nMels + 1)));
+  const binHz = sr / N_FFT;
+  const bands = [];
+  for (let m = 0; m < nMels; m++) {
+    const lo = pts[m], mid = pts[m + 1], hi = pts[m + 2];
+    const b0 = Math.max(0, Math.floor(lo / binHz)), b1 = Math.min(nb - 1, Math.ceil(hi / binHz));
+    const w = [];
+    for (let b = b0; b <= b1; b++) {
+      const f = b * binHz;
+      let v = 0;
+      if (f > lo && f <= mid) v = (f - lo) / (mid - lo);
+      else if (f > mid && f < hi) v = (hi - f) / (hi - mid);
+      w.push(v);
+    }
+    if (!w.some(v => v > 0)) { const bc = Math.min(nb - 1, Math.round(mid / binHz)); bands.push({ b0: bc, w: [1] }); }
+    else bands.push({ b0, w });
+  }
+  const n = x.length, frames = 1 + Math.floor(n / hop);
+  const db = new Float32Array(frames * nMels);
+  const re = new Float64Array(N_FFT), im = new Float64Array(N_FFT);
+  let maxdb = -1e9;
+  for (let t = 0; t < frames; t++) {
+    const start = t * hop - N_FFT / 2;
+    for (let i = 0; i < N_FFT; i++) { re[i] = x[reflect(start + i, n)] * HANN[i]; im[i] = 0; }
+    fft2048(re, im);
+    for (let m = 0; m < nMels; m++) {
+      const bd = bands[m];
+      let s = 0;
+      for (let k = 0; k < bd.w.length; k++) { const b = bd.b0 + k; s += bd.w[k] * (re[b] * re[b] + im[b] * im[b]); }
+      const v = 10 * Math.log10(Math.max(1e-10, s));
+      db[t * nMels + m] = v;
+      if (v > maxdb) maxdb = v;
+    }
+    if ((t & 127) === 0) await yieldFn();
+  }
+  const floor = maxdb - 80;
+  const env = new Float32Array(frames);
+  for (let t = 1; t < frames; t++) {
+    let s = 0;
+    for (let m = 0; m < nMels; m++) {
+      const a = Math.max(db[t * nMels + m], floor), b = Math.max(db[(t - 1) * nMels + m], floor);
+      if (a > b) s += a - b;
+    }
+    env[t] = s / nMels;
+  }
+  return env;
+}
+
+/* поиск долей: темп по автокорреляции + динамическое программирование (как в librosa) */
+function beatTrack(env, fps, forcedBpm) {
+  const n = env.length;
+  let mean = 0; for (let i = 0; i < n; i++) mean += env[i]; mean /= n;
+  let varr = 0; for (let i = 0; i < n; i++) varr += (env[i] - mean) ** 2;
+  const std = Math.sqrt(varr / n) || 1;
+  const e = new Float64Array(n);
+  for (let i = 0; i < n; i++) e[i] = env[i] / std;
+
+  const minLag = Math.max(2, Math.floor(60 * fps / 300)), maxLag = Math.min(n - 1, Math.ceil(60 * fps / 30));
+  const ac = new Float64Array(maxLag + 1);
+  for (let l = minLag; l <= maxLag; l++) {
+    let s = 0;
+    for (let i = l; i < n; i++) s += (env[i] - mean) * (env[i - l] - mean);
+    ac[l] = Math.max(0, s / (n - l));
+  }
+  let acMax = 0; for (let l = minLag; l <= maxLag; l++) if (ac[l] > acMax) acMax = ac[l];
+  const center = forcedBpm > 0 ? forcedBpm : 120;
+  let bestLag = minLag, bestV = -Infinity;
+  for (let l = minLag; l <= maxLag; l++) {
+    const bpm = 60 * fps / l;
+    const prior = -0.5 * Math.pow(Math.log2(bpm) - Math.log2(center), 2);
+    const v = Math.log1p(1e6 * ac[l] / (acMax || 1)) + prior;
+    if (v > bestV) { bestV = v; bestLag = l; }
+  }
+  const bpm = 60 * fps / bestLag;
+  const P = bestLag;
+
+  const hw = Math.round(P);
+  const win = new Float64Array(2 * hw + 1);
+  for (let i = -hw; i <= hw; i++) win[i + hw] = Math.exp(-0.5 * Math.pow(i * 32 / P, 2));
+  const local = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    let s = 0;
+    const a = Math.max(0, i - hw), b = Math.min(n - 1, i + hw);
+    for (let j = a; j <= b; j++) s += e[j] * win[i - j + hw];
+    local[i] = s;
+  }
+  const tight = forcedBpm > 0 ? 1000 : 100;
+  const dMin = Math.max(1, Math.round(P / 2)), dMax = Math.round(2 * P);
+  const pen = new Float64Array(dMax + 1);
+  for (let d = dMin; d <= dMax; d++) pen[d] = -tight * Math.pow(Math.log(d / P), 2);
+  let lmax = 0; for (let i = 0; i < n; i++) if (local[i] > lmax) lmax = local[i];
+  const thresh = 0.01 * lmax;
+  const cum = new Float64Array(n), back = new Int32Array(n).fill(-1);
+  let first = true;
+  for (let i = 0; i < n; i++) {
+    let best = -Infinity, bj = -1;
+    for (let d = dMin; d <= dMax; d++) {
+      const j = i - d;
+      if (j < 0) break;
+      const v = cum[j] + pen[d];
+      if (v > best) { best = v; bj = j; }
+    }
+    if (bj < 0) { cum[i] = local[i]; back[i] = -1; }
+    else { cum[i] = local[i] + best; back[i] = bj; }
+    if (first && local[i] < thresh) back[i] = -1; else first = false;
+  }
+  const peaks = [];
+  for (let i = 1; i < n - 1; i++) if (cum[i] > cum[i - 1] && cum[i] >= cum[i + 1]) peaks.push(i);
+  if (!peaks.length) return { tempo: bpm, beats: [] };
+  const pth = 0.5 * median(peaks.map(i => cum[i]));
+  let tail = peaks[peaks.length - 1];
+  for (let k = peaks.length - 1; k >= 0; k--) if (cum[peaks[k]] >= pth) { tail = peaks[k]; break; }
+  const frames = [];
+  for (let i = tail; i >= 0; i = back[i]) frames.push(i);
+  frames.reverse();
+  return { tempo: bpm, beats: frames.map(f => f / fps) };
+}
+
+function extendGrid(beats, dur) {
+  if (beats.length < 2) return beats;
+  const d = [];
+  for (let i = 1; i < beats.length; i++) d.push(beats[i] - beats[i - 1]);
+  const step = median(d);
+  const head = [];
+  for (let t = beats[0] - step; t >= 0; t -= step) head.push(t);
+  head.reverse();
+  const tail = [];
+  for (let t = beats[beats.length - 1] + step; t < dur; t += step) tail.push(t);
+  return head.concat(beats, tail);
+}
+
+/* где на самом деле лежат ноты внутри доли: (сдвиг сетки, уже существующий свинг) */
+function analyzeSwing(env, fps, beats) {
+  const nb = 48;
+  const h = new Float64Array(nb);
+  let bi = 0;
+  for (let k = 0; k < env.length; k++) {
+    const t = k / fps;
+    while (bi < beats.length && beats[bi] < t) bi++;
+    const idx = bi - 1;
+    if (idx < 0 || idx >= beats.length - 1) continue;
+    const ph = (t - beats[idx]) / (beats[idx + 1] - beats[idx]);
+    const bin = Math.min(nb - 1, Math.floor(ph * nb));
+    h[bin] += env[k];
+  }
+  const kern = [1, 2, 3, 2, 1], ks = 9;
+  const hs = new Float64Array(nb);
+  for (let i = 0; i < nb; i++) {
+    let s = 0;
+    for (let k = -2; k <= 2; k++) s += kern[k + 2] * h[(i + k + nb) % nb];
+    hs[i] = s / ks;
+  }
+  let i1 = 0;
+  for (let i = 1; i < nb; i++) if (hs[i] > hs[i1]) i1 = i;
+  const dist = i => Math.min(Math.abs(i - i1), nb - Math.abs(i - i1));
+  let i2 = -1, v2 = 0;
+  for (let i = 0; i < nb; i++) {
+    const v = dist(i) > nb * 0.15 ? hs[i] : 0;
+    if (i2 < 0 || v > v2) { i2 = i; v2 = v; }
+  }
+  const p1 = (i1 + 0.5) / nb, p2 = (i2 + 0.5) / nb;
+  const base = median(hs);
+  if (v2 - base < 0.15 * (hs[i1] - base)) return { off: p1 < 0.5 ? p1 : p1 - 1, r: 0.5 };
+  const d = ((p2 - p1) % 1 + 1) % 1;
+  let off, r;
+  if (d < 0.5) { off = p2; r = 1 - d; } else { off = p1; r = d; }
+  if (off > 0.5) off -= 1;
+  if (Math.abs(r - 0.5) < 0.06) r = 0.5;
+  return { off, r };
+}
+
+function shiftGrid(beats, off) {
+  const out = [];
+  for (let i = 0; i < beats.length; i++) {
+    const step = i < beats.length - 1 ? beats[i + 1] - beats[i] : beats[i] - beats[i - 1];
+    const b = beats[i] + off * step;
+    if (b >= 0) out.push(b);
+  }
+  return out;
+}
+
+/* какая доля - "раз": та, где самые сильные басовые удары */
+async function findDownbeats(y, sr, beats, perBar, yieldFn) {
+  if (beats.length < perBar * 2) return beats.filter((_, i) => i % perBar === 0);
+  const env = await onsetStrength(y, sr, HOP, 8, 300, yieldFn);
+  const nF = env.length;
+  const rms = new Float64Array(nF);
+  for (let t = 0; t < nF; t++) {
+    let s = 0;
+    const st = t * HOP - N_FFT / 2;
+    for (let i = 0; i < N_FFT; i++) { const v = y[reflect(st + i, y.length)]; s += v * v; }
+    rms[t] = Math.sqrt(s / N_FFT);
+  }
+  let eMax = 1e-9, rMax = 1e-9;
+  for (let t = 0; t < nF; t++) { if (env[t] > eMax) eMax = env[t]; if (rms[t] > rMax) rMax = rms[t]; }
+  const score = beats.map(b => {
+    const f = Math.min(nF - 1, Math.max(0, Math.floor(b * sr / HOP)));
+    return env[f] / eMax + rms[f] / rMax;
+  });
+  let bestP = 0, bestM = -Infinity;
+  for (let p = 0; p < perBar; p++) {
+    let s = 0, c = 0;
+    for (let i = p; i < score.length; i += perBar) { s += score[i]; c++; }
+    const m = c ? s / c : 0;
+    if (m > bestM) { bestM = m; bestP = p; }
+  }
+  return beats.filter((_, i) => i >= bestP && (i - bestP) % perBar === 0);
+}
+
+/* время выхода -> время входа. Слабая доля из позиции r переезжает в позицию s */
+function makeSwingMap(beats, s, r) {
+  const last = beats.length - 1;
+  return function (t) {
+    if (t < beats[0] || t >= beats[last]) return t;
+    let lo = 0, hi = last;
+    while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (beats[mid] <= t) lo = mid; else hi = mid; }
+    const b0 = beats[lo], L = beats[lo + 1] - b0, u = t - b0, split = s * L;
+    return u < split ? b0 + u * (r / s) : b0 + r * L + (u - split) * ((1 - r) / (1 - s));
+  };
+}
+
+/* фазовый вокодер с переменной скоростью чтения, потоково (без хранения всей STFT) */
+async function swingChannel(x, steps, onProgress, yieldFn) {
+  const n = x.length, nFrames = 1 + Math.floor(n / HOP), nb = N_FFT / 2 + 1;
+  const re = new Float64Array(N_FFT), im = new Float64Array(N_FFT);
+  const zero = { mag: new Float32Array(nb), ang: new Float32Array(nb) };
+  const cache = new Map();
+  function spec(k) {
+    if (k >= nFrames) return zero;
+    let s = cache.get(k);
+    if (s) return s;
+    const st = k * HOP - N_FFT / 2;
+    for (let i = 0; i < N_FFT; i++) { re[i] = x[reflect(st + i, n)] * HANN[i]; im[i] = 0; }
+    fft2048(re, im);
+    const mag = new Float32Array(nb), ang = new Float32Array(nb);
+    for (let b = 0; b < nb; b++) { mag[b] = Math.hypot(re[b], im[b]); ang[b] = Math.atan2(im[b], re[b]); }
+    s = { mag, ang };
+    cache.set(k, s);
+    return s;
+  }
+  const phiAdv = new Float64Array(nb);
+  for (let b = 0; b < nb; b++) phiAdv[b] = Math.PI * HOP * b / (nb - 1);
+  const phase = new Float64Array(nb);
+  { const s0 = spec(0); for (let b = 0; b < nb; b++) phase[b] = s0.ang[b]; }
+  const out = new Float64Array(n), wss = new Float64Array(n);
+  const TWO_PI = 2 * Math.PI;
+  for (let t = 0; t < steps.length; t++) {
+    const step = steps[t], i = Math.floor(step), a = step - i;
+    const c0 = spec(i), c1 = spec(i + 1);
+    for (const k of cache.keys()) if (k < i) cache.delete(k);
+    for (let b = 0; b < nb; b++) {
+      const mag = (1 - a) * c0.mag[b] + a * c1.mag[b];
+      re[b] = mag * Math.cos(phase[b]);
+      im[b] = mag * Math.sin(phase[b]);
+      let dp = c1.ang[b] - c0.ang[b] - phiAdv[b];
+      dp -= TWO_PI * Math.round(dp / TWO_PI);
+      phase[b] += phiAdv[b] + dp;
+    }
+    /* обратное БПФ через сопряжение: полный эрмитов спектр */
+    im[0] = 0; im[nb - 1] = 0;
+    for (let b = 1; b < nb - 1; b++) { re[N_FFT - b] = re[b]; im[N_FFT - b] = -im[b]; }
+    for (let b = 0; b < N_FFT; b++) im[b] = -im[b];
+    fft2048(re, im);
+    const st = t * HOP - N_FFT / 2;
+    for (let j = 0; j < N_FFT; j++) {
+      const p = st + j;
+      if (p < 0 || p >= n) continue;
+      out[p] += (re[j] / N_FFT) * HANN[j];
+      wss[p] += HANN[j] * HANN[j];
+    }
+    if ((t & 63) === 0) { onProgress(t / steps.length); await yieldFn(); }
+  }
+  const res = new Float32Array(n);
+  for (let p = 0; p < n; p++) res[p] = wss[p] > 1e-10 ? out[p] / wss[p] : out[p];
+  return res;
+}
+
+async function applySwing(chans, sr, beats, rIn, sOut, onProgress, yieldFn) {
+  if (Math.abs(sOut - rIn) < 0.005 || beats.length < 2) return chans;
+  const n = chans[0].length, nFrames = 1 + Math.floor(n / HOP);
+  const map = makeSwingMap(beats, sOut, rIn);
+  const steps = new Float64Array(nFrames);
+  for (let t = 0; t < nFrames; t++) {
+    const tin = map(t * HOP / sr);
+    steps[t] = Math.min(Math.max(tin * sr / HOP, 0), nFrames - 1.001);
+  }
+  const out = [];
+  for (let c = 0; c < chans.length; c++) {
+    out.push(await swingChannel(chans[c], steps, p => onProgress((c + p) / chans.length), yieldFn));
+  }
+  return out;
+}
+
+function applyAccent(chans, sr, downbeats, accentDb) {
+  if (accentDb <= 0) return chans;
+  const n = chans[0].length;
+  const boost = new Float32Array(n);
+  const peak = Math.pow(10, accentDb / 20) - 1;
+  const attack = 0.010, tau = 0.18;
+  for (const d of downbeats) {
+    const a0 = Math.max(d - attack, 0);
+    const i0 = Math.floor(a0 * sr), i1 = Math.min(Math.floor((d + tau * 5) * sr), n);
+    for (let i = i0; i < i1; i++) {
+      const tt = i / sr;
+      const env = tt < d ? (tt - a0) / attack : Math.exp(-(tt - d) / tau);
+      const v = peak * env;
+      if (v > boost[i]) boost[i] = v;
+    }
+  }
+  return chans.map(c => { const o = new Float32Array(n); for (let i = 0; i < n; i++) o[i] = c[i] * (1 + boost[i]); return o; });
+}
+
+function encodeWav(chans, sr) {
+  const nCh = chans.length, n = chans[0].length;
+  const buf = new ArrayBuffer(44 + n * nCh * 2);
+  const v = new DataView(buf);
+  const str = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  str(0, "RIFF"); v.setUint32(4, 36 + n * nCh * 2, true); str(8, "WAVE"); str(12, "fmt ");
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, nCh, true);
+  v.setUint32(24, sr, true); v.setUint32(28, sr * nCh * 2, true); v.setUint16(32, nCh * 2, true);
+  v.setUint16(34, 16, true); str(36, "data"); v.setUint32(40, n * nCh * 2, true);
+  let o = 44;
+  for (let i = 0; i < n; i++) for (let c = 0; c < nCh; c++) {
+    const s = Math.max(-1, Math.min(1, chans[c][i]));
+    v.setInt16(o, s < 0 ? s * 0x8000 : s * 0x7fff, true); o += 2;
+  }
+  return new Blob([buf], { type: "audio/wav" });
+}
+
+async function jazify(chans, sr, opt, log, progress) {
+  const yieldFn = makeYielder();
+  const dur = chans[0].length / sr;
+  log("анализ ритма...");
+  const an = toAnalysis(chans, sr);
+  const env = await onsetStrength(an.y, an.sr, HOP, 64, 0, yieldFn);
+  const fps = an.sr / HOP;
+  const bt = beatTrack(env, fps, opt.bpm);
+  let beats = extendGrid(bt.beats, dur);
+  if (beats.length < 2) throw new Error("не нашёл ритм");
+  log("BPM: " + bt.tempo.toFixed(1) + "   (долей найдено: " + beats.length + ")");
+
+  const env2 = await onsetStrength(an.y, an.sr, 256, 64, 0, yieldFn);
+  const sw = analyzeSwing(env2, an.sr / 256, beats);
+  if (Math.abs(sw.off) > 0.03) beats = shiftGrid(beats, sw.off);
+  const rIn = sw.r;
+  const sOut = opt.swing > 0.5 ? Math.min(rIn + (opt.swing - 0.5) * (1 - rIn) / 0.5, 0.85) : rIn;
+  log(rIn > 0.5
+    ? "в треке уже есть свинг: " + rIn.toFixed(2) + " -> добавляю сверху до " + sOut.toFixed(2)
+    : "трек ровный -> свинг " + sOut.toFixed(2));
+
+  const downs = await findDownbeats(an.y, an.sr, beats, opt.perBar, yieldFn);
+  log("первых долей: " + downs.length + ", акцент +" + opt.accent + " дБ");
+
+  log("обработка...");
+  let y = await applySwing(chans, sr, beats, rIn, sOut, progress, yieldFn);
+  y = applyAccent(y, sr, downs, opt.accent);
+  let pk = 0;
+  for (const c of y) for (let i = 0; i < c.length; i++) { const a = Math.abs(c[i]); if (a > pk) pk = a; }
+  if (pk > 0.98) { const g = 0.98 / pk; y = y.map(c => c.map(v => v * g)); }
+  return y;
+}
+
+if (typeof module !== "undefined") module.exports = { jazify, encodeWav, beatTrack, onsetStrength, analyzeSwing };
+
+/* ============================ интерфейс ============================ */
+
+if (typeof document !== "undefined") {
+  const $ = id => document.getElementById(id);
+  const ids = ["swing", "accent", "beats", "bpm"];
+  for (const id of ids) {
+    const saved = localStorage.getItem("jazizer." + id);
+    if (saved !== null) $(id).value = saved;
+    $(id).addEventListener("change", () => localStorage.setItem("jazizer." + id, $(id).value));
+  }
+
+  const logEl = $("log"), results = $("results"), dropText = $("droptext");
+  let busy = false;
+  const queue = [];
+
+  const log = s => { logEl.textContent += s + "\n"; };
+
+  async function decode(file) {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    try {
+      const ab = await file.arrayBuffer();
+      const buf = await ctx.decodeAudioData(ab);
+      const chans = [];
+      for (let c = 0; c < buf.numberOfChannels; c++) chans.push(new Float32Array(buf.getChannelData(c)));
+      return { chans, sr: buf.sampleRate };
+    } finally { ctx.close(); }
+  }
+
+  async function run() {
+    if (busy) return;
+    busy = true;
+    while (queue.length) {
+      const file = queue.shift();
+      const opt = {
+        swing: parseFloat($("swing").value) || 0.5,
+        accent: parseFloat($("accent").value) || 0,
+        perBar: Math.max(2, parseInt($("beats").value) || 4),
+        bpm: parseFloat($("bpm").value) || 0,
+      };
+      logEl.textContent = ">>> " + file.name + "\n";
+      try {
+        log("декодирую...");
+        const { chans, sr } = await decode(file);
+        const out = await jazify(chans, sr, opt, log, p => { dropText.textContent = "обработка: " + Math.round(p * 100) + "%"; });
+        const blob = encodeWav(out, sr);
+        const url = URL.createObjectURL(blob);
+        const name = file.name.replace(/\.[^.]+$/, "") + "_jazz.wav";
+        const div = document.createElement("div");
+        div.innerHTML = "<p></p><audio controls></audio><br><a></a><hr>";
+        div.querySelector("p").textContent = name;
+        div.querySelector("audio").src = url;
+        const a = div.querySelector("a"); a.href = url; a.download = name; a.textContent = "скачать " + name;
+        results.prepend(div);
+        log("готово: " + name);
+      } catch (e) {
+        log("[!] ошибка с " + file.name + ": " + (e && e.message || e));
+      }
+    }
+    dropText.innerHTML = "ПЕРЕТАЩИ ФАЙЛЫ СЮДА<br>или нажми, чтобы выбрать (mp3, wav, m4a, flac, ogg...)";
+    busy = false;
+  }
+
+  function add(files) {
+    for (const f of files) queue.push(f);
+    run();
+  }
+
+  $("file").addEventListener("change", e => { add(e.target.files); e.target.value = ""; });
+  const drop = $("drop");
+  window.addEventListener("dragover", e => { e.preventDefault(); drop.style.background = "#ddd"; });
+  window.addEventListener("dragleave", e => { if (!e.relatedTarget) drop.style.background = ""; });
+  window.addEventListener("drop", e => {
+    e.preventDefault(); drop.style.background = "";
+    if (e.dataTransfer && e.dataTransfer.files.length) add(e.dataTransfer.files);
+  });
+}
+</script>
+</body>
+</html>
